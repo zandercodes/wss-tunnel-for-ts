@@ -1,0 +1,294 @@
+TS3 Tunnel – Phase 1: Architektur- und Machbarkeitsbericht
+Stand: 11. Dezember 2026
+
+1. Entscheidung und Untersuchungsumfang
+
+Ein rein prozessinternes Plugin mit Winsock-Hooks ist prinzipiell ein
+untersuchbarer Ansatz ohne Treiber, Dienst oder Netzwerkadapter. Die
+vollständige, transparente Umleitung für einen konkreten TeamSpeak-3-Client
+ist damit aber NICHT nachgewiesen. Insbesondere fehlen ein verlässlicher
+Nachweis der Socket-Zuordnung und eine Implementierung der tatsächlich
+verwendeten Empfangs- und Completion-Semantik. Eine Freigabe als
+funktionierende Architektur oder für die Transport- und Integrationsphasen
+wäre derzeit nicht gerechtfertigt.
+
+Dieser Bericht wertet das offizielle Plugin-SDK, die Windows-Dokumentation
+und MinHook aus. Im Repository war außer einer README keine Implementierung
+vorhanden. Die Untersuchung lief unter Linux ohne Windows-TeamSpeak-Client,
+installiertes Plugin oder kontrollierten TeamSpeak-Server. Es wurden weder
+Client-Binärdateien noch Laufzeit-Traces untersucht, kein Hook und kein
+Voice-Test ausgeführt. Clientversion, Bitness, Windows-Version und tatsächliche
+Winsock-Aufrufpfade sind daher unbekannt. Die folgenden Hook-Kandidaten sind
+Hypothesen, keine Behauptungen über die Interna eines TeamSpeak-Clients.
+
+Entscheidung: bedingtes Forschungs-Go für den abgegrenzten PoC in Abschnitt 7,
+kein Produktivitäts- oder Integrations-Go. Phase 2 darf nach Bereitstellung der
+Testumgebung genau diesen Nachweis führen; spätere Phasen bleiben gesperrt,
+bis ihre Voraussetzungen und die PoC-Abnahmekriterien erfüllt sind.
+
+2. Offizielle TeamSpeak-Schnittstelle
+
+Das offizielle TS3-Client-Plugin-SDK [1, 2] beschreibt eine native
+Plugin-Schnittstelle. Pflicht-Exports sind unter anderem Name, Version,
+API-Version, Autor, Beschreibung, ts3plugin_setFunctionPointers,
+ts3plugin_init und ts3plugin_shutdown. Die vom Client übergebene
+TS3Functions-Tabelle bietet Client-Funktionen; ihre tatsächlich verfügbare
+Version muss zum installierten Client passen [2, 3]. Optionale Exports
+umfassen Konfiguration, Befehle, Menüs, Hotkeys und Informationsanzeige.
+Sie ermöglichen eine spätere Bedienoberfläche, nicht automatisch deren
+Thread-Sicherheit oder eine Netzwerkumleitung.
+
+ts3plugin_onConnectStatusChangeEvent meldet Status und Fehler zu einer
+serverConnectionHandlerID; ts3plugin_currentServerConnectionChanged meldet
+die aktuell ausgewählte Verbindung. Die ID ist eine logische Client-API-ID,
+kein dokumentiertes Winsock-SOCKET. Das Beispiel nutzt getServerConnectInfo
+für Host und Port [4]; daraus folgt weder die tatsächlich gewählte IP noch
+eine eindeutige Socket-Zuordnung oder Verfügbarkeit vor dem ersten Datagramm.
+DNS, mehrere Verbindungen zum gleichen Ziel und erneute Verbindungsversuche
+sind gesondert zu prüfen. Rückgabewerte und sensible Felder wie Passwörter
+müssen beim Einsatz der Funktion berücksichtigt werden; nicht protokollieren.
+Die Funktionstabelle enthält außerdem startConnection/stopConnection,
+requestConnectionInfo und getConnectionVariableAs... [3]. Die zugehörigen
+lesbaren CONNECTION_*-Werte umfassen unter anderem Server-IP/-Port,
+Paket- und Bytezähler sowie Paketverlust [11]; Verfügbarkeit und Zeitpunkt
+sind nach SDK-Vertrag zu beachten. Diese Metadaten und Steuerfunktionen
+liefern weder ein Socket-Handle noch eine austauschbare Transportschnittstelle.
+
+Die Voice-Callbacks wie ts3plugin_onEditCapturedVoiceDataEvent und
+ts3plugin_onEditPlaybackVoiceDataEvent arbeiten mit Audio-Samples, nicht mit
+dem unveränderten verschlüsselten Netzwerkdatagramm. Andere Callbacks melden
+beispielsweise Verbindungsinformationen, Text oder Dateitransferstatus [2].
+In den untersuchten Plugin-Exports und der Funktionstabelle ist keine
+dokumentierte generische Schnittstelle gefunden worden, die rohe Voice-UDP-
+Pakete oder den zugehörigen Socket bereitstellt oder ersetzt [2, 3]. Das ist
+eine Aussage über das untersuchte SDK, kein Beweis über private Interna.
+Ein Audio-Callback ist daher kein Ersatz für pakettransparente Interception.
+
+3. Kandidaten für Interception und Zuordnung
+
+Die endgültige Hook-Menge wird erst anhand reproduzierbarer Traces bestimmt.
+Ein Hook auf einen Export sieht nur Aufrufe, die tatsächlich über diesen
+Einstiegspunkt laufen. Dynamisch geladene Funktionszeiger, andere APIs,
+Provider- oder andere interne Pfade müssen gesondert beobachtet werden.
+Keine Port-9987-Heuristik als Identitätsbeweis verwenden.
+
+* socket/WSASocket, bind, connect, getsockname, getpeername: Familie,
+  Socket-Typ, lokale Bindung und gegebenenfalls UDP-Peer erfassen. Ein Socket
+  kann erst beim Senden implizit gebunden werden. UDP-connect unterscheidet
+  sich von einem TCP-Verbindungsaufbau. Beobachten, ob weitere Erzeugungs-
+  oder Duplikationspfade vorkommen.
+* sendto/WSASendTo sowie send/WSASend: Ziel, Daten, Flags, Scatter/Gather und
+  Rückgabewerte einschließlich synchroner oder überlappender Aufrufe prüfen.
+  Abgefangener Versand darf nicht zusätzlich über den Originalsendeweg gehen.
+* recvfrom/WSARecvFrom sowie recv/WSARecv: Ursprungsadresse, Puffer, Flags und
+  Datagrammgrenzen erhalten; ein verbundener UDP-Socket kann andere
+  Empfangsaufrufe verwenden. Quelladresse und Port müssen für den Client wie
+  vom ursprünglichen Server erscheinen, nicht wie vom lokalen Test-Endpunkt.
+* select/WSAPoll, WSAEventSelect/WSAEnumNetworkEvents, WSAAsyncSelect,
+  ioctlsocket/WSAIoctl und getsockopt/setsockopt: tatsächlich genutzte
+  Readiness-, Event-, Nichtblockierungs- und Abfragepfade untersuchen. Nicht
+  alle benötigen zwangsläufig einen Hook. Eine künstliche Empfangsqueue muss
+  mit allen vom Client beobachteten Zuständen konsistent sein.
+* closesocket/shutdown: Lebenszyklus und ausstehende I/O behandeln. Auch
+  Abbruch- und Completion-APIs sowie die Erzeugung/Zuordnung eines IOCP sind
+  zu untersuchen, falls tatsächlich verwendet.
+
+Innerhalb des eigenen Prozesses sind alle über einen globalen API-Hook
+erreichbaren Sockets betroffen, auch solche anderer Plugins oder des eigenen
+Transports. Daher ist der Prozess allein kein ausreichendes Auswahlkriterium.
+Eine Zuordnung benötigt mindestens Socket-Typ/Familie, lokale und entfernte
+Adresse, Richtung, Lebenszyklus und eine belegte Korrelation zur logischen
+Verbindung. Zeitliche Nähe und Adresse/Port sind Indizien, keine eindeutige
+Identität: Zwei Server-Tabs können denselben Endpunkt verwenden; Callback-
+Zeitpunkte und DNS-Auflösung können nach dem ersten Paket liegen. Bestehende
+Sockets beim späteren Laden und recycelte SOCKET-Werte brauchen eigene Tests;
+ein Generationszähler verhindert Verwechslung nach close.
+
+Nicht zugeordnete oder mehrdeutige Sockets dürfen nicht als Voice klassifiziert
+werden. Ein Pass-through erhält fremde Anwendungen/Plugins, ist bei aktiviertem
+Tunnel aber kein Schutz vor direktem Voice-Leak. Der PoC muss deshalb vor dem
+ersten relevanten Senden eine nachweisbare Zuordnung oder ein explizites,
+sichtbares Fail-closed-Verhalten für die betroffene Verbindung zeigen. Kann
+er beide Anforderungen nicht gleichzeitig erfüllen, ist die Architektur für
+den geforderten transparenten Betrieb nicht freigegeben.
+
+4. Asynchrone Semantik und eingehende Pakete
+
+Bei WSARecvFrom mit OVERLAPPED können Puffer vorab bereitgestellt werden. Ein
+Aufruf kann sofort fertig werden oder SOCKET_ERROR/WSA_IO_PENDING liefern;
+im letzteren Fall ist er gestartet und wird später abgeschlossen. Adresse und
+Länge sind bei ausstehendem Empfang erst nach Completion verwendbar [5].
+Completion-Routinen, Event-Objekte, WSAGetOverlappedResult und IO Completion
+Ports sind unterschiedliche Beobachtungswege. APC-Callbacks benötigen den
+richtigen Thread und dessen alertable wait; mehrere Completion-Meldungen
+können anders als die Pufferbereitstellung eintreffen [5, 6]. Bei IOCP sind
+Completion-Key, OVERLAPPED-Identität, Bytezahl, Status und Benachrichtigungs-
+modus einschließlich sofortiger Erfolge relevant [5, 7].
+Ein gesetztes Low-Bit im OVERLAPPED-Event kann die IOCP-Benachrichtigung
+unterdrücken; eine fehlgeschlagene Completion wird beim Dequeue anders
+erkennbar als ein Timeout ohne Completion [12]. closesocket kann ausstehende
+Operationen abbrechen, ohne dass deren Completion bereits bei Rückkehr
+eingetroffen ist; zugehöriger Speicher darf erst danach freigegeben werden [13].
+
+Ein einzelner recvfrom-Hook genügt daher nicht: Wartet der Client bereits auf
+Kernel-Readiness oder auf eine ausstehende Completion, macht eine private
+Paketqueue den Socket nicht automatisch lesbar und erfüllt keine ausstehende
+I/O. Ein Plugin kann nicht einfach ein Completion-Paket posten und damit
+beliebige Winsock-Ergebnis-, Fehler-, Event- und APC-Semantik garantieren.
+Das jeweilige Zustellverfahren muss für die beobachteten Aufrufpfade zunächst
+entworfen und gegen einen ungeänderten Vergleichssocket getestet werden.
+Auch ausstehende Sends, Completion genau einmal, Pufferlebensdauer,
+Reihenfolge, Cancellation und Schließen während I/O sind Abnahmerisiken.
+
+Für synchrone und nichtblockierende Pfade sind insbesondere WSAEWOULDBLOCK,
+Timeouts, MSG_PEEK, leere UDP-Datagramme, zu kleine Puffer/WSAEMSGSIZE,
+Quelladresse und Datagrammgrenzen zu prüfen [8]. WSAEventSelect verändert den
+Socket auf nichtblockierend und besitzt Regeln für Ereignis-Reaktivierung;
+ein bloß gesetztes Event ersetzt diese Regeln nicht [9]. IPv4, IPv6 und
+Dual-Stack einschließlich Scope-ID und IPv4-mapped-Adressen sind abhängig vom
+tatsächlich genutzten Clientpfad zu prüfen. Fehler müssen in den passenden
+Winsock-Fehlerkanal und an den richtigen Aufrufer gelangen.
+
+5. MinHook und Risiken
+
+MinHook ist eine x86/x64-Windows-API-Hooking-Bibliothek mit Trampolinen und
+gebündelter Aktivierung [10]. Sie kann in einer DLL verwendet werden, ist aber
+keine Socket-Erkennung und kein Mechanismus für UDP-Readiness oder Completion.
+Für ARM64 ist diese Bibliothek laut Header nicht vorgesehen. Kleine oder nicht
+patchbare Ziele können fehlschlagen; andere Hook-Bibliotheken/Plugins,
+Sicherheitssoftware und Client-Updates können kollidieren. Initialisierung,
+Laden und Entladen müssen ohne Loader-Lock-Deadlocks, mit Fehler-Rollback und
+erst nach Abklingen aktiver Hook-Aufrufe erfolgen. MinHook weist darauf hin,
+dass einzelne Enable/Disable-Aufrufe Threads anhalten und fortsetzen [10].
+Kompatibilität und rechtliche/SDK-Verträglichkeit sind für die konkrete
+Clientversion vor Produktnutzung gesondert zu prüfen.
+
+Wesentliche Risiken und Gegenmaßnahmen:
+
+* Falsche oder verspätete Socket-Zuordnung: kontrollierte Mehrfachverbindungen
+  und direkter Leak-Test; bei Mehrdeutigkeit keine Produktfreigabe.
+* Verlust von Readiness/Completion-Semantik: Vergleich mit ungeändertem
+  Winsock-Testprogramm für jeden tatsächlich verwendeten Modus.
+* Rekursion und Deadlocks: Trampoline für Originalpfade, explizite
+  Transport-Socket-Ausnahme, Reentrancy-Schutz; keine WSS-, DNS-, UI- oder
+  blockierenden Warteschlangenoperationen im Hook.
+* Überlast und Abbruch: begrenzte Queues mit messbarer Drop- und
+  Fehlerstrategie; keine unbeschränkten Retries und keine als UDP-Retransmit
+  getarnte Wiederholung. Fehlerverhalten darf keine direkte Umgehung erzeugen.
+* Datenschutz und Stabilität: keine Voice-Payloads, Tokens oder Passwörter
+  protokollieren; nur notwendige Metadaten in kontrollierter Testumgebung.
+  Race-, Close-, Unload- und Langzeittests; kein Prozessabsturz.
+* TCP-Head-of-Line-Blocking kann Voice-Latenz und Jitter erhöhen. Eine spätere
+  Messung unter kontrolliertem Verlust ist erforderlich; ein Verbindungsaufbau
+  ist kein Performance-Nachweis. Dateiübertragung und sonstiges TCP sind nicht
+  durch den Voice-UDP-PoC abgedeckt.
+
+6. Architektonische Folgerungen für spätere Phasen
+
+Ein späterer Gateway müsste pro authentifizierter Sitzung mehrere getrennte
+Flows mit begrenzten Ressourcen unterstützen. Das Ziel darf nicht frei vom
+Client als beliebiger UDP-Proxy gewählt werden. Der gewünschte interne
+Docker-DNS-Name steht nicht im Widerspruch zu einem Schutz vor privaten
+Zielen, wenn explizit konfigurierte, eng begrenzte interne TeamSpeak-Ziele als
+Ausnahme erlaubt sind; sonst private, Loopback-, Link-Local- und sonstige
+unerlaubte Ziele verweigern. Aufgelöste IP und Port vor Verwendung prüfen und
+für den Flow festlegen, um DNS-Rebinding nicht durch erneute ungeprüfte
+Auflösung zu ermöglichen. Authentifizierung, TLS-Zertifikatsprüfung,
+Timeouts, Limits und Token-Rotation sind vor einem Deployment eigenständig
+nachzuweisen. Das Gateway kann den Server-UDP-Peer clientseitig nicht selbst
+vortäuschen; das bleibt Aufgabe der nachzuweisenden Interception.
+
+Ist dieser Nachweis nicht möglich, sind Alternativen nur mit geänderten
+Anforderungen zu betrachten: eine von TeamSpeak offiziell bereitgestellte
+Transport-Erweiterung, falls künftig vorhanden; eine separat betriebene
+Netzwerk-/VPN-Lösung mit dafür nötigem Adapter oder Dienst; oder ein
+vorgelagertes Netzwerkgateway in einer entsprechend kontrollierten
+Umgebung. Die letzten beiden erfüllen die Ein-DLL-/Keine-Zusatzkomponenten-
+Vorgabe nicht; keine davon wird hier als bereits verfügbare TS3-API behauptet.
+
+7. Konkreter PoC- und Abnahmeplan
+
+Voraussetzungen und Testprotokoll:
+* Windows-Version und Architektur, genaue TS3-Client- und Plugin-API-Version,
+  SDK-Commit, Compiler, MinHook-Version und Testserver-Version festhalten.
+  Eigene kontrollierte Testserver und Testkonten verwenden; zu Beginn die
+  Einwilligung und Zulässigkeit der Instrumentierung klären.
+* Erst einen nur beobachtenden, abschaltbaren Trace im eigenen Prozess
+  einsetzen: API-Aufruf, Thread, Zeit, Socket-Generation, Familie/Typ,
+  Adressmetadaten, Flags, blocking/overlapped, Rückgabe und Completion-Art;
+  keine Payloads oder Zugangsdaten speichern. Erfolgreich nur, wenn der
+  gesamte Pfad vom ersten Verbindungsversuch bis Disconnect und erneuter
+  Verbindung für die getestete Version nachvollziehbar ist. Callbacks und
+  Traces korrelieren; ungeklärte oder umgehende Pfade sind ein Stoppsignal.
+* Die Zuordnung mit zwei Tabs zum selben Endpunkt, abweichendem Voice-Port,
+  mehreren Endpunkten, DNS/IPv4/IPv6, fremdem UDP im selben Prozess und
+  Laden vor/nach Verbindungsaufbau testen. Jeder relevante Socket muss vor dem
+  ersten unterdrückten Paket eindeutig zugeordnet sein; es darf keinen
+  falschen Treffer und kein direktes Voice-Paket bei aktiviertem Tunnel geben.
+
+Testprogramm vor TeamSpeak:
+* Ein eigenes Windows-UDP-Testprogramm und ein lokaler UDP-Echo-Endpunkt
+  dienen als kontrollierte Peers; der lokale Test-Endpunkt ist nur
+  Testinfrastruktur, kein Bestandteil des ausgelieferten Produkts. Zuerst
+  Baseline ohne Hooks, dann identische Tests mit Hooks und lokalem
+  Testtransport. Synthetische Datagramme bytegenau vergleichen.
+* Verbundene und unverbundene UDP-Sockets, sendto/recvfrom,
+  send/recv, WSA-Send/Receive, Scatter/Gather, blocking/nonblocking,
+  select/WSAPoll, Event/AsyncSelect und die im Trace tatsächlich gefundenen
+  Overlapped-, Event-, APC- und IOCP-Pfade gegen die Baseline testen.
+  Nur erfolgreich nachgewiesene Modi dürfen als unterstützt gelten.
+* Leere und große Datagramme, kurze Puffer, MSG_PEEK, Source-IP/Port,
+  Timeout, WSAEWOULDBLOCK, Abschlussstatus und Flags vergleichen. Parallele
+  Flows, Queue-Vollzustand, Transportausfall, pending I/O, Cancellation,
+  Socket-Close/-Wiederverwendung, wiederholtes Laden/Entladen und gleichzeitige
+  Hooks testen. Kein verlorener/doppelter Completion, keine verwaisten
+  Ressourcen, keine Endlosschleife und kein Deadlock.
+* Durch Mitschnitt am kontrollierten ursprünglichen Testziel und lokale
+  Zähler nachweisen: Bei aktiviertem PoC erreicht kein abgefangenes
+  Datagramm das ursprüngliche Ziel direkt; das Echo kehrt mit ursprünglicher
+  Quelladresse und unverändertem Inhalt in den richtigen Socket zurück.
+  Bei deaktiviertem PoC und für fremde Sockets bleibt die Baseline erhalten.
+
+TeamSpeak-Nachweis nach bestandenen Testprogramm-Tests:
+* Plugin vor Verbindungsaufbau laden; bidirektionale Voice mit mindestens zwei
+  kontrollierten Teilnehmern und zwei parallelen Verbindungen testen.
+  Tests für IPv4/IPv6 und beobachtete Netzwerkpfade wiederholen. Synthetische
+  Payload-Vergleiche im Testprogramm und Datagramm-Zähler/Mitschnitte an den
+  kontrollierten Endpunkten belegen unveränderte Weiterleitung und das Fehlen
+  direkter UDP-Pakete; Voice-Funktion allein genügt nicht. Keine Voice-Daten
+  dauerhaft speichern.
+* Trennung und Wiederverbindung, wiederholten Socket-Close, deaktivierten
+  Tunnel und konkurrierenden UDP-Verkehr testen. Ergebnisse, genaue Versionen,
+  nicht unterstützte Pfade, Fehlversuche und Reproduktionsschritte
+  dokumentieren. Eine nicht reproduzierbare Zuordnung, falsche Completion,
+  direkter Leak, Absturz oder fehlende bidirektionale Voice bedeutet
+  Nichtbestehen. Kein Übergang zum Protokoll/Gateway bei Nichtbestehen.
+
+8. Quellen
+
+[1] Offizielles SDK und Hinweise: https://github.com/teamspeak/ts3client-pluginsdk
+[2] Untersuchte Plugin-Exports, festes SDK-Revision:
+    https://github.com/teamspeak/ts3client-pluginsdk/blob/4aa90a53aa150cbf81e13bc97e68c0431b26499f/src/plugin.h
+[3] Client-Funktionstabelle, dieselbe Revision:
+    https://github.com/teamspeak/ts3client-pluginsdk/blob/4aa90a53aa150cbf81e13bc97e68c0431b26499f/include/ts3_functions.h
+[4] Offizielles Plugin-Beispiel:
+    https://github.com/teamspeak/ts3client-pluginsdk/blob/4aa90a53aa150cbf81e13bc97e68c0431b26499f/src/plugin.c
+[5] Microsoft, WSARecvFrom:
+    https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsarecvfrom
+[6] Microsoft, Overlapped I/O und Events:
+    https://learn.microsoft.com/en-us/windows/win32/winsock/overlapped-i-o-and-event-objects-2
+[7] Microsoft, Completion-Notification-Modi:
+    https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setfilecompletionnotificationmodes
+[8] Microsoft, recvfrom:
+    https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-recvfrom
+[9] Microsoft, WSAEventSelect:
+    https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsaeventselect
+[10] MinHook-Dokumentation und Header:
+    https://github.com/TsudaKageyu/minhook
+    https://github.com/TsudaKageyu/minhook/blob/master/include/MinHook.h
+[11] SDK-Verbindungsvariablen:
+    https://github.com/teamspeak/ts3client-pluginsdk/blob/4aa90a53aa150cbf81e13bc97e68c0431b26499f/include/teamspeak/public_definitions.h
+[12] Microsoft, GetQueuedCompletionStatus:
+    https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-getqueuedcompletionstatus
+[13] Microsoft, closesocket:
+    https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-closesocket
